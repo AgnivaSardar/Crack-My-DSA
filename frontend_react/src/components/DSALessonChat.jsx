@@ -320,6 +320,8 @@ export default function DSALessonChat({
     if (onSubtabChange) onSubtabChange(tab)
   }
 
+  const isAdmin = !guestUser && userEmail && userEmail.toLowerCase() === 'agniva.sardar@gmail.com'
+
   const [openDoubts, setOpenDoubts] = useState({})
   const [doubtInputs, setDoubtInputs] = useState({})
   const [doubtLoading, setDoubtLoading] = useState({})
@@ -700,14 +702,32 @@ export default function DSALessonChat({
           </div>
         ) : viewTab === 'lab' ? (
           /* --- INTERACTIVE CODING LAB TAB --- */
-          <DSACodingLab
-            topic={topic}
-            problems={problems}
-            userEmail={userEmail}
-            guestUser={guestUser}
-            onToggleProblemProgress={onToggleProblemProgress}
-            onToast={onToast}
-          />
+          isAdmin ? (
+            <DSACodingLab
+              topic={topic}
+              problems={problems}
+              userEmail={userEmail}
+              guestUser={guestUser}
+              onToggleProblemProgress={onToggleProblemProgress}
+              onToast={onToast}
+            />
+          ) : (
+            <div className="dsa-locked-container" style={{ padding: '3.5rem 1.5rem', textAlign: 'center', background: 'rgba(255,255,255,0.02)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.08)', margin: '1.5rem 0' }}>
+              <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.75rem', marginBottom: '1.25rem' }}>
+                <IconConstruction size={32} color="#f59e0b" />
+                <IconLock size={32} color="#38bdf8" />
+              </div>
+              <h3 style={{ fontSize: '1.3rem', fontWeight: 600, color: '#fff', marginBottom: '0.5rem' }}>
+                Interactive Lab & Practice IDE — Under Construction
+              </h3>
+              <p style={{ color: '#aaa', fontSize: '0.9rem', maxWidth: '520px', margin: '0 auto 1.5rem', lineHeight: '1.6' }}>
+                This feature is currently under construction and available exclusively for authorized developer accounts.
+              </p>
+              <button className="dsa-btn-action solid" onClick={() => setViewTab('problems')} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <IconBack /> Back to Problems & Solutions
+              </button>
+            </div>
+          )
         ) : (
           /* --- PROBLEMS & SOLUTIONS CODE STREAM TAB --- */
           <div id="tour-dsa-problems">
