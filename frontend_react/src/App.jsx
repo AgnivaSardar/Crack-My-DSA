@@ -341,15 +341,6 @@ export default function App() {
       const solvedList = await getUserSolvedProblems(userEmail)
       setSolvedProblems(solvedList)
     }
-
-    // Auto-launch feature tour on new guest login / sign in
-    setTimeout(() => {
-      handleStartTour()
-    }, 400)
-
-    if (isNewUser) {
-      setTimeout(() => setTourOpen(true), 600)
-    }
   }
 
   function handleOpenAuth() {

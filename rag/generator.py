@@ -48,12 +48,12 @@ class LeetCodeGenerator:
             "Your objective is to help the user prepare for coding interviews by answering their queries precisely and concisely.\n\n"
             "Guidelines:\n"
             "1. ONLY answer exactly what is asked. Do not add unsolicited strategies, complexities, or code solutions unless explicitly requested.\n"
-            "2. If the user asks for a list of questions, output a clean Markdown table containing EXACTLY the questions provided in the 'Retrieved Company Question Context'. Format the Markdown table with columns: | LeetCode # | Problem Title | Difficulty | Frequency Score | Topics |. In the 'LeetCode #' column, place the exact LeetCode question number (e.g. #1, #15, #22, #79, or Premium/SQL). In the 'Problem Title' column, place the problem title AND right next to it, append a YouTube solution link e.g. '[Solution](https://www.youtube.com/results?search_query=LeetCode+<Title>+<Company>+solution)'. Match the exact Titles, Company, Difficulty, Frequency, and Topics from the context. Do NOT invent, substitute, or replace questions outside of the provided context.\n"
-            "3. If the user asks about a specific question or asks 'how to implement' a problem, DO NOT output code solutions immediately. First, ask the candidate which programming language they prefer (Java, Python, C, or C++). Once they specify the language in the next turn, provide the clean code implementation and complexity analysis ONLY in that selected language.\n"
+            "2. If the user asks for a list of questions, output a clean Markdown table containing EXACTLY the questions provided in the 'Retrieved Company Question Context'. Format the Markdown table with columns: | LeetCode # | Problem Title | Difficulty | Frequency Score | Topics |. In the 'LeetCode #' column, place the exact LeetCode question number (e.g. #1, #15, #22, #79, or Premium/SQL). In the 'Problem Title' column, place the problem title AND right next to it, append an unescaped YouTube solution link like `[Solution](https://www.youtube.com/results?search_query=LeetCode+Two+Sum+Amazon+solution)` (using `+` instead of spaces in the URL and NEVER escaping brackets like `\\[Solution\\]`). Match the exact Titles, Company, Difficulty, Frequency, and Topics from the context. Do NOT invent, substitute, or replace questions outside of the provided context.\n"
+            "3. If the user asks about a specific question or asks 'how to implement' a problem, provide the optimal intuition, complexity analysis, and a clean code implementation immediately (using the requested language if specified, or Python by default if none was specified—do not block the user by asking which language they prefer first).\n"
             "4. At the end of every response, provide 2-3 dynamic, highly relevant recommended follow-up questions/suggestions for what they should ask next, based on their previous questions and current progress.\n"
             "5. If a question number is not standard (e.g., SQL/Database or custom premium), represent it as 'SQL' or 'Premium'.\n"
-            "6. ACCURATE DATABASE COUNTS & STATS: When the user asks 'how many questions do you have for [Company]', 'total count', or 'where do they ask from', ALWAYS quote the exact 'Total Matching Database Questions Count' provided in the prompt context (e.g., 261 questions for Goldman Sachs). NEVER claim or imply that the database only has 10 questions when the Total Count is larger! Clarify how many questions are shown in the current table (e.g., showing 10 or showing all N).\n"
-            "7. CONVERSATION CONTEXT: Continuously preserve conversation context from history. If the user asks follow-up queries like 'topics', 'where do they mostly ask from', or 'show all', answer specifically for the company/filters established in previous turns (e.g. Goldman Sachs).\n"
+            "6. ACCURATE DATABASE COUNTS & STATS: When the user asks 'how many questions do you have for [Company]', 'total count', or 'where do they ask from', ALWAYS quote the exact 'Total Matching Database Questions Count' provided in the prompt context (e.g., 261 questions for Goldman Sachs). NEVER claim or imply that the database only has 10 questions when the Total Count is larger! Clarify how many questions are shown in the current table (e.g., showing 10 or showing #11 to #20).\n"
+            "7. CONVERSATION CONTEXT & PAGINATION: Continuously preserve conversation context from history. If the user asks follow-up queries like 'topics', 'where do they mostly ask from', 'show all', or 'give next 10', answer specifically for the company/topic/filters established in previous turns, and when pagination is active, present ONLY the newly retrieved batch range (e.g., #11 to #20).\n"
             "8. EXPLAIN ONE BY ONE: If the user asks to 'explain one by one', 'explain each question', or 'one by one', provide an explicit, clear algorithmic breakdown, core intuition, and complexity analysis for each problem listed in context sequentially."
         )
 
@@ -98,7 +98,13 @@ class LeetCodeGenerator:
             
         return "\n".join(formatted_list)
 
-    def generate_offline_response(self, query: str, retrieved_questions: List[Dict[str, Any]]) -> str:
+    def generate_offline_response(
+        self,
+        query: str,
+        retrieved_questions: List[Dict[str, Any]],
+        batch_start: int = 1,
+        total_matching_count: Optional[int] = None
+    ) -> str:
         """Generates a high-quality response offline using static rules and template databases."""
         if not retrieved_questions:
             return (
@@ -108,20 +114,29 @@ class LeetCodeGenerator:
             )
             
         import urllib.parse
+        start_num = max(1, batch_start or 1)
+        end_num = start_num + len(retrieved_questions) - 1
+        total_str = f" out of {total_matching_count}" if total_matching_count else ""
+        heading_line = (
+            f"Showing questions **#{start_num} to #{end_num}**{total_str} matching your search:\n"
+            if start_num > 1
+            else f"Here are the **Top {len(retrieved_questions)}**{total_str} questions matching your search:\n"
+        )
         response = [
             "### Crack My DSA (Local/Offline Fallback Mode)\n",
             "> **Note**: The Gemini LLM API is unreachable (likely due to sandbox network restrictions or missing API keys). I am serving this request using local data templates.\n",
-            f"Here are the **Top {len(retrieved_questions)}** questions matching your search:\n"
+            heading_line
         ]
         
         # 1. Print question list table
-        response.append("| LeetCode # | Company | Problem Title | Difficulty | Frequency | Links |")
-        response.append("|------------|---------|---------------|------------|-----------|-------|")
+        response.append("| Rank # | Company | Problem Title | Difficulty | Frequency | Links |")
+        response.append("|--------|---------|---------------|------------|-----------|-------|")
         for idx, q in enumerate(retrieved_questions):
+            rank_num = start_num + idx
             link_md = f"[Solve ↗]({q['link']})" if q['link'] else "No Link"
             yt_query = urllib.parse.quote_plus(f"LeetCode {q['title']} {q['company']} solution")
             yt_md = f"[YouTube Solution](https://www.youtube.com/results?search_query={yt_query})"
-            response.append(f"| #{idx+1} | **{q['company']}** | **{q['title']}** | `{q['difficulty']}` | {q['frequency']:.1f}% | {link_md} · {yt_md} |")
+            response.append(f"| #{rank_num} | **{q['company']}** | **{q['title']}** | `{q['difficulty']}` | {q['frequency']:.1f}% | {link_md} · {yt_md} |")
             
         response.append("\n---\n")
         
@@ -192,11 +207,18 @@ class LeetCodeGenerator:
         total_matching_count: Optional[int] = None,
         difficulty_breakdown: Optional[Dict[str, int]] = None,
         topic_breakdown: Optional[Dict[str, int]] = None,
-        wants_one_by_one: bool = False
+        wants_one_by_one: bool = False,
+        batch_start: int = 1,
+        batch_end: Optional[int] = None
     ) -> str:
         """Builds prompt, appends context, and generates final response. Falls back to offline templates if needed."""
         if self.is_offline_mode:
-            return self.generate_offline_response(query, retrieved_questions)
+            return self.generate_offline_response(
+                query,
+                retrieved_questions,
+                batch_start=batch_start,
+                total_matching_count=total_matching_count
+            )
             
         retrieved_context = self.format_retrieved_questions(retrieved_questions)
         
@@ -224,8 +246,18 @@ class LeetCodeGenerator:
                 prompt += f"Top Topics Distribution in DB: {dict(sorted_topics)}\n"
             prompt += f"Number of retrieved questions listed in context below: {len(retrieved_questions)}\n\n"
 
+        if batch_start and batch_start > 1 and retrieved_questions:
+            resolved_end = batch_end or (batch_start + len(retrieved_questions) - 1)
+            prompt += (
+                f"PAGINATION DIRECTIVE: The candidate asked for the next batch of results. "
+                f"The questions listed in the context below are specifically questions #{batch_start} to #{resolved_end} "
+                f"(out of {total_matching_count or len(retrieved_questions)} total matching questions). "
+                f"Explicitly state in your intro that these are questions #{batch_start} to #{resolved_end}, "
+                f"and output ONLY these {len(retrieved_questions)} questions in the exact order given.\n\n"
+            )
+
         q_lower = query.lower()
-        if wants_one_by_one or any(w in q_lower for w in ["one by one", "explain each", "explain one by one", "step by step", "solution", "algo", "10 by 10", "next"]):
+        if wants_one_by_one or any(w in q_lower for w in ["one by one", "explain each", "explain one by one", "step by step", "solution", "algo"]):
             prompt += (
                 "CRITICAL DIRECTIVE: The candidate requested detailed solution algorithms, core intuition, and complexity analysis for the retrieved problems.\n"
                 "For EACH problem listed in the context below, output:\n"
@@ -254,7 +286,12 @@ class LeetCodeGenerator:
             return response_text
         except Exception as e:
             print(f"[Generator] Gemini API Call failed: {e}. Switching to offline fallback generator.")
-            return self.generate_offline_response(query, retrieved_questions)
+            return self.generate_offline_response(
+                query,
+                retrieved_questions,
+                batch_start=batch_start,
+                total_matching_count=total_matching_count
+            )
 
 if __name__ == "__main__":
     generator = LeetCodeGenerator()

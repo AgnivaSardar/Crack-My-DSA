@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: crack-my-dsa-1
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python run.py --api
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.12
+      - key: EMBEDDING_PROVIDER
+        value: local
+      - key: DATA_DIR
+        value: leetcode-company-wise-problems-main
+      - key: CHROMA_DB_DIR
+        value: data/chroma_db
+      - key: PROCESSED_DATA_DIR
+        value: data/processed
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+
+  - type: web
+    name: crackmydsa
+    runtime: static
+    buildCommand: cd frontend_react && npm install && npm run build
+    staticPublishPath: frontend_react/dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_BASE_URL
+        value: https://crack-my-dsa-1.onrender.com

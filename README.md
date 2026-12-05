@@ -2,7 +2,7 @@
 
 > **An Intelligent RAG-Driven Company Interview Assistant & Comprehensive Strivers A2Z DSA Sheet Platform**
 
-[![Live Application](https://img.shields.io/badge/Live%20Demo-crack--my--dsa.vercel.app-38bdf8?style=for-the-badge&logo=vercel)](https://crack-my-dsa.vercel.app)
+[![Live Application](https://img.shields.io/badge/Live%20Demo-crackmydsa.onrender.com-38bdf8?style=for-the-badge&logo=render)](https://crackmydsa.onrender.com)
 [![React](https://img.shields.io/badge/Frontend-React%2018%20%7C%20Vite%205-61DAFB?style=for-the-badge&logo=react)](https://react.dev)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI%20%7C%20Python%203.10+-009688?style=for-the-badge&logo=fastapi)](https://fastapi.tiangolo.com)
 [![Google Gemini](https://img.shields.io/badge/AI%2FLLM-Google%20Gemini%20RAG-4285F4?style=for-the-badge&logo=google)](https://ai.google.dev)
@@ -136,7 +136,7 @@ flowchart TD
 | **Vector Store** | ChromaDB (`chromadb`) |
 | **Embeddings & LLM** | Google Gemini API (`google-generativeai`, `text-embedding-004`, `gemini-1.5-pro`) |
 | **Database** | Supabase PostgreSQL (`supabase-py`), LocalStorage |
-| **Deployment** | Vercel (Frontend SPA), AWS EC2 / Render (Backend API) |
+| **Deployment** | Render Static Site (Frontend SPA), Render Web Service (Backend API) |
 
 ---
 

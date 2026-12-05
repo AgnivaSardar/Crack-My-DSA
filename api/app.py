@@ -140,7 +140,7 @@ async def query_rag(request: QueryRequest):
         if request.history:
             history_dicts = [{"role": msg.role, "content": msg.content} for msg in request.history]
 
-        target_limit = request.limit or 10
+        target_limit = request.limit
 
         meta = retriever.retrieve_with_meta(request.query, limit=target_limit, history=history_dicts)
         retrieved_questions = meta.get("results", [])
@@ -149,6 +149,8 @@ async def query_rag(request: QueryRequest):
         topic_breakdown = meta.get("topic_breakdown")
         parsed_params = meta.get("parsed_params")
         wants_one_by_one = parsed_params.wants_one_by_one if parsed_params else False
+        batch_start = meta.get("batch_start", 1)
+        batch_end = meta.get("batch_end")
 
         if is_exclude_explicit and user_solved_titles:
             solved_set = set(t.strip().lower() for t in user_solved_titles)
@@ -163,7 +165,9 @@ async def query_rag(request: QueryRequest):
             total_matching_count=total_matching_count,
             difficulty_breakdown=difficulty_breakdown,
             topic_breakdown=topic_breakdown,
-            wants_one_by_one=wants_one_by_one
+            wants_one_by_one=wants_one_by_one,
+            batch_start=batch_start,
+            batch_end=batch_end
         )
         
         return QueryResponse(

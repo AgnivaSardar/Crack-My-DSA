@@ -423,6 +423,13 @@ export default function ChatArea({
                     remarkPlugins={[remarkGfm, remarkMath]}
                     rehypePlugins={[rehypeKatex]}
                     components={{
+                      a({ node, children, ...props }) {
+                        return (
+                          <a {...props} target="_blank" rel="noopener noreferrer">
+                            {children}
+                          </a>
+                        )
+                      },
                       code({ node, inline, className, children, ...props }) {
                         const match = /language-(\w+)/.exec(className || '')
                         const codeText = String(children).replace(/\n$/, '')
@@ -433,7 +440,9 @@ export default function ChatArea({
                       }
                     }}
                   >
-                    {msg.content.replace(/<br\s*\/?>/gi, '\n\n')}
+                    {msg.content
+                      .replace(/<br\s*\/?>/gi, '\n\n')
+                      .replace(/\\\[([^\]]+)\\\]\(([^)]+)\)/g, '[$1]($2)')}
                   </ReactMarkdown>
                 ) : (
                   <span style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</span>

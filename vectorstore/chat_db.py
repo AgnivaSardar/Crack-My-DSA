@@ -21,6 +21,7 @@ class ChatDatabaseManager:
             try:
                 import psycopg2
                 import psycopg2.extras
+                from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
                 # Handle raw @ in password if unencoded
                 if "@" in pg_url and "%40" not in pg_url:
                     parts = pg_url.split("://")
@@ -30,8 +31,16 @@ class ChatDatabaseManager:
                             user_pass = user_pass_host[0] + "%40" + user_pass_host[1]
                             host_db = "@".join(user_pass_host[2:])
                             pg_url = f"{parts[0]}://{user_pass}@{host_db}"
-                
-                conn = psycopg2.connect(pg_url)
+
+                # Strip Prisma/pgbouncer query parameter unsupported by psycopg2
+                parsed = urlparse(pg_url)
+                if parsed.query:
+                    qs = parse_qs(parsed.query, keep_blank_values=True)
+                    qs.pop("pgbouncer", None)
+                    new_query = urlencode(qs, doseq=True)
+                    pg_url = urlunparse(parsed._replace(query=new_query))
+
+                conn = psycopg2.connect(pg_url, connect_timeout=5)
                 self.is_postgres = True
                 print("ChatDatabaseManager: Connected to Supabase PostgreSQL database.")
                 return conn

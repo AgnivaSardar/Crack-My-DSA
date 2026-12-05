@@ -51,7 +51,65 @@ class LeetCodeRetriever:
             
         return True
 
-    def retrieve_offline(self, parsed_params: QueryParameters, limit: int, wants_non_dsa: bool = False) -> Dict[str, Any]:
+    def _count_listed_items(self, content_text: str) -> int:
+        """Counts how many problems were listed in an assistant message."""
+        import re
+        if not content_text:
+            return 0
+        # Count markdown table data rows (exclude header and separator rows)
+        table_rows = 0
+        for line in content_text.splitlines():
+            s = line.strip()
+            if s.startswith("|") and s.count("|") >= 3:
+                if re.match(r'^\|\s*[-:|\s]+$', s):
+                    continue
+                if re.search(r'\b(Problem Title|Difficulty|Frequency|LeetCode #)\b', s, re.IGNORECASE):
+                    continue
+                table_rows += 1
+        if table_rows > 0:
+            return table_rows
+
+        # Fallback: count numbered list items or LC # references
+        numbered = re.findall(r'^\s*\d+\.\s+.+', content_text, re.MULTILINE)
+        if numbered:
+            return len(numbered)
+        lc_matches = re.findall(r'LC\s*#\d+', content_text)
+        return len(lc_matches)
+
+    def _infer_next_start_index(self, history: Optional[List[Dict[str, str]]]) -> int:
+        """Infers the 1-based starting index for 'next N' / 'more' pagination queries from history."""
+        import re
+        if not history:
+            return 1
+
+        # 1. Check the most recent assistant message for an explicit range (e.g. "#11 to #20", "items 11 to 20")
+        for m in reversed(history):
+            if m.get("role") == "assistant":
+                content_text = m.get("content", "")
+                match_range = re.search(
+                    r'(?:items?|problems?|questions?|results?|showing)\s*#?(\d+)\s*(?:to|–|-)\s*#?(\d+)',
+                    content_text,
+                    re.IGNORECASE
+                )
+                if match_range:
+                    return max(1, int(match_range.group(2)) + 1)
+                break
+
+        # 2. Otherwise sum items shown across consecutive turns back to the original search query
+        total_shown = 0
+        for i in range(len(history) - 1, -1, -1):
+            msg = history[i]
+            role = msg.get("role")
+            content = msg.get("content", "")
+            if role == "assistant":
+                total_shown += self._count_listed_items(content)
+            elif role == "user":
+                is_pag = bool(re.search(r'\b(next|more)\b', content.lower()))
+                if not is_pag:
+                    break
+        return max(1, total_shown + 1)
+
+    def retrieve_offline(self, parsed_params: QueryParameters, limit: int, wants_non_dsa: bool = False, start_index: int = 1) -> Dict[str, Any]:
         """Performs a direct keyword/metadata search on the cleaned JSON file without vector store or internet."""
         # Map company case-insensitively to database value
         if parsed_params.company:
@@ -176,20 +234,24 @@ class LeetCodeRetriever:
             for t in t_list:
                 topic_counts[t] = topic_counts.get(t, 0) + 1
 
-        # Sort by requested metric or by score descending
+        # Sort deterministically by requested metric or by score descending
         if parsed_params.sort_by == "frequency":
-            filtered_results.sort(key=lambda x: x["frequency"], reverse=True)
+            filtered_results.sort(key=lambda x: (x["frequency"], x["acceptance_rate"], x["title"]), reverse=True)
         elif parsed_params.sort_by == "acceptance_rate":
-            filtered_results.sort(key=lambda x: x["acceptance_rate"], reverse=True)
+            filtered_results.sort(key=lambda x: (x["acceptance_rate"], x["frequency"], x["title"]), reverse=True)
         else:
-            filtered_results.sort(key=lambda x: x["score"], reverse=True)
-            
-        effective_limit = total_matching_count if (parsed_params.wants_all or limit >= 100) else min(limit, total_matching_count)
+            filtered_results.sort(key=lambda x: (x["score"], x["frequency"], x["title"]), reverse=True)
+
+        start_idx = max(1, start_index or 1)
+        effective_limit = total_matching_count if (parsed_params.wants_all or limit >= 100) else min(limit, max(0, total_matching_count - (start_idx - 1)))
+        paged_results = filtered_results[start_idx - 1 : start_idx - 1 + effective_limit]
         return {
-            "results": filtered_results[:effective_limit],
+            "results": paged_results,
             "total_count": total_matching_count,
             "difficulty_breakdown": diff_counts,
-            "topic_breakdown": topic_counts
+            "topic_breakdown": topic_counts,
+            "batch_start": start_idx,
+            "batch_end": start_idx - 1 + len(paged_results)
         }
 
     def extract_custom_list_from_history(self, chat_history: Optional[List[Dict[str, str]]]) -> List[Dict[str, Any]]:
@@ -250,8 +312,13 @@ class LeetCodeRetriever:
 
     def retrieve_with_meta(self, query: str, limit: Optional[int] = None, history: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
         """Parses query with history and returns retrieved matching problems + total dataset metadata."""
+        import re
         is_offline = self.embedder.is_offline if self.embedder else True
-        
+        extra_companies = list(self.company_map.values())
+        fallback_params = self.query_parser.fallback_parse_query(
+            query, history=history, extra_companies=extra_companies
+        )
+
         parsed_params = None
         if not is_offline:
             try:
@@ -261,45 +328,54 @@ class LeetCodeRetriever:
                 is_offline = True
 
         if not parsed_params:
-            parsed_params = self._fallback_parse_query(query, history=history)
-            
+            parsed_params = fallback_params
+
+        q_lower = query.lower()
+        is_pagination_query = bool(re.search(r'\b(next|more)\b', q_lower)) or bool(
+            re.search(r'\b(?:from\s+)?(\d+)\s*(?:to|\-)\s*(\d+)\b', q_lower)
+        )
+
+        # Ensure follow-up pagination inherits missing filters and never resets to index 1
+        if is_pagination_query:
+            if not parsed_params.company and fallback_params.company:
+                parsed_params.company = fallback_params.company
+            if not parsed_params.topic and fallback_params.topic:
+                parsed_params.topic = fallback_params.topic
+            if not parsed_params.difficulty and fallback_params.difficulty:
+                parsed_params.difficulty = fallback_params.difficulty
+            if not parsed_params.timeframe and fallback_params.timeframe:
+                parsed_params.timeframe = fallback_params.timeframe
+            if not parsed_params.sort_by:
+                parsed_params.sort_by = fallback_params.sort_by or "frequency"
+            if not parsed_params.batch_count and fallback_params.batch_count:
+                parsed_params.batch_count = fallback_params.batch_count
+            if not re.search(r'\b(?:from\s+)?(\d+)\s*(?:to|\-)\s*(\d+)\b', q_lower):
+                if not parsed_params.batch_start_index or parsed_params.batch_start_index <= 1:
+                    parsed_params.batch_start_index = self._infer_next_start_index(history)
+
         if parsed_params.company:
             comp_lower = parsed_params.company.lower()
             if comp_lower in self.company_map:
                 parsed_params.company = self.company_map[comp_lower]
-                
-        search_limit = limit if limit is not None else parsed_params.limit
+
+        search_limit = limit if limit is not None else (parsed_params.batch_count or parsed_params.limit)
         if parsed_params.wants_all:
             search_limit = 250
-            
-        q_lower = query.lower()
+
+        start_idx = max(1, parsed_params.batch_start_index or 1)
         wants_non_dsa = any(w in q_lower for w in ["sql", "database", "pandas", "dataframe", "javascript", "js", "db", "shell", "concurrency"])
 
         # Check if conversation history has a custom problem list stored
         custom_list = self.extract_custom_list_from_history(history)
         if custom_list and (parsed_params.batch_count or "solution" in q_lower or "algo" in q_lower or "one by one" in q_lower or "explain" in q_lower or "next" in q_lower or "give" in q_lower):
-            import re
-            start_idx = parsed_params.batch_start_index or 1
-            if "next" in q_lower and not parsed_params.batch_start_index:
-                last_end = 0
-                if history:
-                    for m in reversed(history):
-                        if m.get("role") == "assistant":
-                            content_text = m.get("content", "")
-                            match_range = re.search(r'(?:items?|problems?|questions?)\s+\d+\s+to\s+(\d+)', content_text, re.IGNORECASE)
-                            if match_range:
-                                last_end = int(match_range.group(1))
-                                break
-                            lc_matches = re.findall(r'LC\s*#\d+', content_text)
-                            if lc_matches:
-                                last_end = len(lc_matches)
-                                break
-                start_idx = max(1, last_end + 1)
+            custom_start = parsed_params.batch_start_index or 1
+            if "next" in q_lower and (not parsed_params.batch_start_index or parsed_params.batch_start_index <= 1):
+                custom_start = self._infer_next_start_index(history)
 
             count = parsed_params.batch_count or 10
-            end_idx = start_idx - 1 + count
-            sliced_items = custom_list[start_idx - 1 : end_idx]
-            
+            end_idx = custom_start - 1 + count
+            sliced_items = custom_list[custom_start - 1 : end_idx]
+
             diff_counts = {}
             topic_counts = {}
             for r in sliced_items:
@@ -309,7 +385,7 @@ class LeetCodeRetriever:
                 for t in t_list:
                     topic_counts[t] = topic_counts.get(t, 0) + 1
 
-            print(f"[Retriever] Custom memory list active: serving items {start_idx} to {start_idx - 1 + len(sliced_items)} of {len(custom_list)}.")
+            print(f"[Retriever] Custom memory list active: serving items {custom_start} to {custom_start - 1 + len(sliced_items)} of {len(custom_list)}.")
             return {
                 "results": sliced_items,
                 "total_count": len(custom_list),
@@ -317,10 +393,10 @@ class LeetCodeRetriever:
                 "difficulty_breakdown": diff_counts,
                 "topic_breakdown": topic_counts,
                 "is_custom_batch": True,
-                "batch_start": start_idx,
-                "batch_end": start_idx - 1 + len(sliced_items)
+                "batch_start": custom_start,
+                "batch_end": custom_start - 1 + len(sliced_items)
             }
-        
+
         db_count = 0
         try:
             if self.db and self.db.collection:
@@ -329,7 +405,7 @@ class LeetCodeRetriever:
             db_count = 0
 
         if is_offline or db_count == 0:
-            res_meta = self.retrieve_offline(parsed_params, search_limit, wants_non_dsa=wants_non_dsa)
+            res_meta = self.retrieve_offline(parsed_params, search_limit, wants_non_dsa=wants_non_dsa, start_index=start_idx)
             res_meta["parsed_params"] = parsed_params
             return res_meta
 
@@ -423,182 +499,30 @@ class LeetCodeRetriever:
                 topic_counts[t] = topic_counts.get(t, 0) + 1
 
         if parsed_params.sort_by == "frequency":
-            processed_results.sort(key=lambda x: x["frequency"], reverse=True)
+            processed_results.sort(key=lambda x: (x["frequency"], x["acceptance_rate"], x["title"]), reverse=True)
         elif parsed_params.sort_by == "acceptance_rate":
-            processed_results.sort(key=lambda x: x["acceptance_rate"], reverse=True)
+            processed_results.sort(key=lambda x: (x["acceptance_rate"], x["frequency"], x["title"]), reverse=True)
         else:
-            processed_results.sort(key=lambda x: x["score"], reverse=True)
-            
-        effective_limit = total_matching_count if parsed_params.wants_all else min(search_limit, total_matching_count)
-        final_results = processed_results[:effective_limit]
-        
-        print(f"[Retriever] Total matching: {total_matching_count}, returning top {len(final_results)}.")
+            processed_results.sort(key=lambda x: (x["score"], x["frequency"], x["title"]), reverse=True)
+
+        effective_limit = total_matching_count if parsed_params.wants_all else min(search_limit, max(0, total_matching_count - (start_idx - 1)))
+        final_results = processed_results[start_idx - 1 : start_idx - 1 + effective_limit]
+
+        print(f"[Retriever] Total matching: {total_matching_count}, returning items {start_idx}..{start_idx - 1 + len(final_results)}.")
         return {
             "results": final_results,
             "total_count": total_matching_count,
             "parsed_params": parsed_params,
             "difficulty_breakdown": diff_counts,
-            "topic_breakdown": topic_counts
+            "topic_breakdown": topic_counts,
+            "batch_start": start_idx,
+            "batch_end": start_idx - 1 + len(final_results)
         }
-        custom_list = self.extract_custom_list_from_history(history)
-        q_lower = query.lower()
-        if custom_list and (parsed_params.batch_count or "solution" in q_lower or "algo" in q_lower or "one by one" in q_lower or "explain" in q_lower or "next" in q_lower or "give" in q_lower):
-            import re
-            start_idx = parsed_params.batch_start_index or 1
-            if "next" in q_lower and not parsed_params.batch_start_index:
-                prev_count = 0
-                if history:
-                    for m in history:
-                        if m.get("role") == "assistant":
-                            matches = re.findall(r'LC\s*#\d+', m.get("content", ""))
-                            prev_count += len(matches)
-                start_idx = max(1, prev_count + 1)
-
-            count = parsed_params.batch_count or 10
-            end_idx = start_idx - 1 + count
-            sliced_items = custom_list[start_idx - 1 : end_idx]
-            
-            diff_counts = {}
-            topic_counts = {}
-            for r in sliced_items:
-                d = r.get("difficulty", "Medium")
-                diff_counts[d] = diff_counts.get(d, 0) + 1
-                t_list = [t.strip() for t in r.get("topics", "").split(",") if t.strip()]
-                for t in t_list:
-                    topic_counts[t] = topic_counts.get(t, 0) + 1
-
-            print(f"[Retriever] Custom memory list active: serving items {start_idx} to {start_idx - 1 + len(sliced_items)} of {len(custom_list)}.")
-            return {
-                "results": sliced_items,
-                "total_count": len(custom_list),
-                "parsed_params": parsed_params,
-                "difficulty_breakdown": diff_counts,
-                "topic_breakdown": topic_counts,
-                "is_custom_batch": True,
-                "batch_start": start_idx,
-                "batch_end": start_idx - 1 + len(sliced_items)
-            }
-
-    def _fallback_parse_query(self, query: str, history: Optional[List[Dict[str, str]]] = None) -> QueryParameters:
-        """Lightweight offline regex parser to extract filters without calling LLM."""
-        import re
-        q_lower = query.lower()
-        
-        # Clean dataset/storage location phrases so "in database" does NOT trigger topic="Database"
-        clean_q = re.sub(r'\b(in|from|the|ur|your|main)\s+(database|dataset|db|system|collection)\b', '', q_lower)
-        clean_q = clean_q.strip()
-
-        company = None
-        difficulty = None
-        topic = None
-        timeframe = None
-        
-        # Check against company map dynamically
-        for comp_name in self.company_map.values():
-            if comp_name.lower() in clean_q:
-                company = comp_name
-                break
-
-        # If company missing, inherit company from recent history
-        if not company and history:
-            for msg in reversed(history[-6:]):
-                content_lower = msg.get("content", "").lower()
-                for comp_name in self.company_map.values():
-                    if comp_name.lower() in content_lower:
-                        company = comp_name
-                        break
-                if company:
-                    break
-                
-        # Parse difficulties
-        found_diffs = []
-        if "easy" in clean_q: found_diffs.append("Easy")
-        if "medium" in clean_q: found_diffs.append("Medium")
-        if "hard" in clean_q: found_diffs.append("Hard")
-        
-        if len(found_diffs) > 0 and len(found_diffs) < 3:
-            difficulty = ",".join(found_diffs)
-        else:
-            difficulty = None
-            
-        # Expanded topics map
-        topics_map = {
-            "backtracking": "Backtracking",
-            "graph": "Graph",
-            "dynamic programming": "Dynamic Programming",
-            "dp": "Dynamic Programming",
-            "array": "Array",
-            "string": "String",
-            "tree": "Tree",
-            "binary tree": "Tree",
-            "hash table": "Hash Table",
-            "hashmap": "Hash Table",
-            "binary search": "Binary Search",
-            "sliding window": "Sliding Window",
-            "two pointers": "Two Pointers",
-            "stack": "Stack",
-            "recursion": "Recursion",
-            "linked list": "Linked List",
-            "bit manipulation": "Bit Manipulation",
-            "trie": "Trie",
-            "matrix": "Matrix",
-            "heap": "Heap (Priority Queue)",
-            "priority queue": "Heap (Priority Queue)",
-            "greedy": "Greedy"
-        }
-        for k, v in topics_map.items():
-            if k in clean_q:
-                topic = v
-                break
-                
-        # Extract timeframe
-        if "30 days" in clean_q or "last month" in clean_q:
-            timeframe = "30 days"
-        elif "3 months" in clean_q or "recent" in clean_q or "recently" in clean_q:
-            timeframe = "3 months"
-        elif "6 months" in clean_q:
-            timeframe = "6 months"
-            
-        # Detect wants_all and is_count_query
-        wants_all = any(w in clean_q for w in ["retrieve all", "show all", "all questions", "all of them", "everything", "all in database", "all problems", "get all", "all"])
-        is_count_query = any(w in clean_q for w in ["how many", "total count", "count of", "number of questions", "how many questions", "how many problems"])
-
-        limit = 250 if wants_all else 10
-        limit_match = re.search(r'\b(top|get|show)\s+(\d+)\b', clean_q)
-        if limit_match and not wants_all:
-            limit = int(limit_match.group(2))
-            
-        sort_by = None
-        if any(w in clean_q for w in ["top", "popular", "most frequent", "frequent", "frequency"]):
-            sort_by = "frequency"
-        elif any(w in clean_q for w in ["acceptance", "easiest"]):
-            sort_by = "acceptance_rate"
-            
-        return QueryParameters(
-            company=company,
-            difficulty=difficulty,
-            topic=topic,
-            semantic_query=query,
-            limit=limit,
-            sort_by=sort_by,
-            timeframe=timeframe,
-            is_count_query=is_count_query,
-            wants_all=wants_all
-        )
 
 if __name__ == "__main__":
     emb_mgr = EmbeddingManager()
     chroma_mgr = ChromaManager()
     retriever = LeetCodeRetriever(emb_mgr, chroma_mgr)
-    test_results = retriever.retrieve("Google Hard Graph questions")
-    for r in test_results:
-        print(f"- {r['company']} | {r['title']} ({r['difficulty']})")
-
-
-if __name__ == "__main__":
-    emb_mgr = EmbeddingManager()
-    chroma_mgr = ChromaManager()
-    retriever = LeetCodeRetriever(emb_mgr, chroma_mgr)
-    test_results = retriever.retrieve("Google Hard Graph questions")
-    for r in test_results:
+    test_results = retriever.retrieve_with_meta("Google Hard Graph questions")
+    for r in test_results.get("results", []):
         print(f"- {r['company']} | {r['title']} ({r['difficulty']})")

@@ -49,11 +49,11 @@ class QueryParameters(BaseModel):
     )
     batch_start_index: Optional[int] = Field(
         default=None,
-        description="The 1-based starting problem index when requesting batch explanations from custom memory lists (e.g. '1 to 10' -> 1, 'next 15' -> 11)."
+        description="The 1-based starting problem index when requesting paginated results or batches (e.g. '1 to 10' -> 1, 'give next 10' after 10 items -> 11, 'next 15' after 10 items -> 11)."
     )
     batch_count: Optional[int] = Field(
         default=None,
-        description="The number of problems requested in a batch (e.g. '10 by 10' -> 10, 'next 15' -> 15, 'next 20' -> 20)."
+        description="The number of problems requested in a page/batch (e.g. 'give next 10' -> 10, '10 by 10' -> 10, 'next 15' -> 15, 'next 20' -> 20)."
     )
 
 class QueryParser:
@@ -62,54 +62,34 @@ class QueryParser:
         self.system_instruction = (
             "You are an expert search engine query parser for a coding interview database.\n"
             "Your task is to analyze user queries and extract filters for company, difficulty, topic, "
-            "limit, sort_by, timeframe, is_count_query, wants_all, and wants_one_by_one, and extract the remaining semantic query.\n\n"
+            "limit, sort_by, timeframe, is_count_query, wants_all, wants_one_by_one, batch_start_index, and batch_count, and extract the remaining semantic query.\n\n"
             "CRITICAL DIRECTIVES:\n"
             "1. Location phrases like 'in database', 'in the database', 'in your database', 'in main database', 'in dataset', 'in total' refer to system storage location. DO NOT parse them as topic='Database'. Set topic='Database' ONLY if the user specifically asks about SQL/Database topic problems (e.g. 'SQL database questions', 'database design problems').\n"
-            "2. If conversation history is provided, check if the current query is a short follow-up (e.g. 'topics', 'how many', 'show all', 'hard ones', 'where do they ask from'). Inherit active context (such as company name like 'Goldman Sachs') from previous conversation turns.\n"
-            "3. If the user asks 'how many', 'total count', 'how many questions', set is_count_query = true.\n"
-            "4. If the user asks for 'all', 'retrieve all', 'show all', 'all questions', 'all of them', set wants_all = true and limit = 250.\n"
-            "5. If the user asks to 'explain one by one', 'explain each', 'one by one', set wants_one_by_one = true.\n"
+            "2. If conversation history is provided, check if the current query is a short follow-up (e.g. 'topics', 'how many', 'show all', 'hard ones', 'where do they ask from', 'give next 10', 'next 10', 'more'). Inherit ALL active filters (company, topic, difficulty, timeframe, sort_by) from previous conversation turns (including structured 'Search: Company | Topic | Difficulty: ... | Recency: ...' messages).\n"
+            "3. PAGINATION ('give next 10', 'next 10', 'next 15', '11 to 20', 'show more'): Set batch_count to the requested number (default 10), limit to batch_count, and batch_start_index to the 1-based next starting index based on how many problems were already listed in the preceding assistant response(s) (e.g. if 10 problems were shown, 'give next 10' sets batch_start_index = 11, batch_count = 10). Do NOT set wants_one_by_one = true just for 'next 10' or 'give next 10'.\n"
+            "4. If the user asks 'how many', 'total count', 'how many questions', set is_count_query = true.\n"
+            "5. If the user asks for 'all', 'retrieve all', 'show all', 'all questions', 'all of them', set wants_all = true and limit = 250.\n"
+            "6. If the user asks to 'explain one by one', 'explain each', 'one by one', set wants_one_by_one = true.\n"
             "Be precise. Set unused filters to null."
         )
 
-    def fallback_parse_query(self, query: str, history: Optional[List[Dict[str, str]]] = None) -> QueryParameters:
-        """Lightweight offline regex parser to extract filters without calling LLM."""
-        q_lower = query.lower()
-        
-        # Clean dataset/storage location phrases so "in database" does NOT trigger topic="Database"
-        clean_q = re.sub(r'\b(in|from|the|ur|your|main)\s+(database|dataset|db|system|collection)\b', '', q_lower).strip()
+    def _extract_filters_from_text(self, text: str, companies_list: List[str]) -> Dict[str, Optional[str]]:
+        """Extracts company, topic, difficulty, and timeframe from a single message string."""
+        clean_q = re.sub(r'\b(in|from|the|ur|your|main)\s+(database|dataset|db|system|collection)\b', '', text.lower()).strip()
 
         company = None
-        difficulty = None
-        topic = None
-        timeframe = None
-
-        # Recognized company names for fallback parsing
-        companies = [
-            "Goldman Sachs", "Google", "Amazon", "Meta", "Microsoft", "Uber", 
-            "Apple", "Netflix", "Bloomberg", "TikTok", "Oracle", "Salesforce", 
-            "Zoho", "Adobe", "LinkedIn", "Twitter", "Walmart"
-        ]
-        for comp_name in companies:
-            if comp_name.lower() in clean_q:
+        for comp_name in companies_list:
+            if re.search(rf'\b{re.escape(comp_name.lower())}\b', clean_q):
                 company = comp_name
                 break
 
-        # If company missing in current query, inherit company from recent history
-        if not company and history:
-            for msg in reversed(history[-6:]):
-                content_lower = msg.get("content", "").lower()
-                for comp_name in companies:
-                    if comp_name.lower() in content_lower:
-                        company = comp_name
-                        break
-                if company:
-                    break
-
         found_diffs = []
-        if "easy" in clean_q: found_diffs.append("Easy")
-        if "medium" in clean_q: found_diffs.append("Medium")
-        if "hard" in clean_q: found_diffs.append("Hard")
+        if re.search(r'\beasy\b', clean_q):
+            found_diffs.append("Easy")
+        if re.search(r'\bmedium\b', clean_q):
+            found_diffs.append("Medium")
+        if re.search(r'\bhard\b', clean_q):
+            found_diffs.append("Hard")
         difficulty = ",".join(found_diffs) if 0 < len(found_diffs) < 3 else None
 
         topics_map = {
@@ -134,41 +114,94 @@ class QueryParser:
             "matrix": "Matrix",
             "heap": "Heap (Priority Queue)",
             "priority queue": "Heap (Priority Queue)",
-            "greedy": "Greedy"
+            "greedy": "Greedy",
+            "sorting": "Sorting",
+            "math": "Math",
         }
         found_topics = []
         for k, v in topics_map.items():
-            if k in clean_q:
+            if re.search(rf'\b{re.escape(k)}\b', clean_q):
                 if v not in found_topics:
                     found_topics.append(v)
-        
-        # If user mentions a single topic, set topic filter. If multiple topics mentioned, keep topic = None to search across all of them
-        if len(found_topics) == 1:
-            topic = found_topics[0]
-        else:
-            topic = None
+        topic = found_topics[0] if len(found_topics) == 1 else None
 
-        wants_all = any(w in clean_q for w in ["retrieve all", "show all", "all questions", "all of them", "everything", "all in database", "all problems", "get all", "all"])
-        is_count_query = any(w in clean_q for w in ["how many", "total count", "count of", "number of questions", "how many questions", "how many problems"])
-        wants_one_by_one = any(w in clean_q for w in ["one by one", "explain each", "explain one by one", "step by step", "each question", "each problem"])
-
+        timeframe = None
         if "30 days" in clean_q or "last month" in clean_q:
             timeframe = "30 days"
         elif "3 months" in clean_q or "last 3 months" in clean_q:
             timeframe = "3 months"
         elif "6 months" in clean_q or "last 6 months" in clean_q:
             timeframe = "6 months"
-        elif ("recent" in clean_q or "recently" in clean_q) and not wants_all:
+        elif "recent" in clean_q or "recently" in clean_q:
             timeframe = "3 months"
-        else:
+
+        return {
+            "company": company,
+            "difficulty": difficulty,
+            "topic": topic,
+            "timeframe": timeframe,
+        }
+
+    def fallback_parse_query(
+        self,
+        query: str,
+        history: Optional[List[Dict[str, str]]] = None,
+        extra_companies: Optional[List[str]] = None
+    ) -> QueryParameters:
+        """Lightweight offline regex parser to extract filters without calling LLM."""
+        q_lower = query.lower()
+        clean_q = re.sub(r'\b(in|from|the|ur|your|main)\s+(database|dataset|db|system|collection)\b', '', q_lower).strip()
+
+        default_companies = [
+            "Goldman Sachs", "Google", "Amazon", "Meta", "Microsoft", "Uber",
+            "Apple", "Netflix", "Bloomberg", "TikTok", "Oracle", "Salesforce",
+            "Zoho", "Adobe", "LinkedIn", "Twitter", "Walmart"
+        ]
+        companies = list(dict.fromkeys((extra_companies or []) + default_companies))
+        # Sort longest first so multi-word company names match before substrings
+        companies.sort(key=len, reverse=True)
+
+        current_filters = self._extract_filters_from_text(query, companies)
+        company = current_filters["company"]
+        difficulty = current_filters["difficulty"]
+        topic = current_filters["topic"]
+        timeframe = current_filters["timeframe"]
+
+        is_pagination_query = bool(re.search(r'\b(next|more|previous|prev)\b', clean_q)) or bool(
+            re.search(r'\b(?:from\s+)?(\d+)\s*(?:to|\-)\s*(\d+)\b', clean_q)
+        )
+
+        # Inherit missing active filters from recent user/assistant history for follow-ups
+        if history:
+            for msg in reversed(history[-8:]):
+                content = msg.get("content", "")
+                if not content:
+                    continue
+                hist_filters = self._extract_filters_from_text(content, companies)
+                if not company and hist_filters["company"]:
+                    company = hist_filters["company"]
+                # Only inherit topic/difficulty/timeframe if user didn't specify a brand-new company
+                if not current_filters["company"] or is_pagination_query:
+                    if not topic and hist_filters["topic"] and msg.get("role") == "user":
+                        topic = hist_filters["topic"]
+                    if not difficulty and hist_filters["difficulty"] and msg.get("role") == "user" and not re.search(r'\b(easy|medium|hard)\b', clean_q):
+                        difficulty = hist_filters["difficulty"]
+                    if not timeframe and hist_filters["timeframe"] and msg.get("role") == "user":
+                        timeframe = hist_filters["timeframe"]
+
+        wants_all = any(w in clean_q for w in ["retrieve all", "show all", "all questions", "all of them", "everything", "all in database", "all problems", "get all"]) or (clean_q.strip() == "all")
+        is_count_query = any(w in clean_q for w in ["how many", "total count", "count of", "number of questions", "how many questions", "how many problems"])
+        wants_one_by_one = any(w in clean_q for w in ["one by one", "explain each", "explain one by one", "step by step", "each question", "each problem"])
+
+        if wants_all and timeframe == "3 months" and "3 months" not in clean_q:
             timeframe = None
 
         limit = 250 if wants_all else 10
-        limit_match = re.search(r'\b(top|get|show)\s+(\d+)\b', clean_q)
+        limit_match = re.search(r'\b(top|get|show|next|give)\s+(\d+)\b', clean_q)
         if limit_match and not wants_all:
             limit = int(limit_match.group(2))
 
-        # Parse custom batch ranges & counts (e.g. "1 to 10", "next 15", "10 by 10", "11 to 25")
+        # Parse custom batch ranges & pagination counts (e.g. "1 to 10", "give next 10", "next 15", "11 to 25")
         batch_start_index = None
         batch_count = None
 
@@ -177,22 +210,25 @@ class QueryParser:
             batch_start_index = int(range_match.group(1))
             end_idx = int(range_match.group(2))
             batch_count = max(1, end_idx - batch_start_index + 1)
+            limit = batch_count
         elif "10 by 10" in clean_q or "first 10" in clean_q:
             batch_start_index = 1
             batch_count = 10
+        elif is_pagination_query:
+            num_match = re.search(r'\b(?:next|give|show|more)?\s*(\d+)\b', clean_q)
+            batch_count = int(num_match.group(1)) if num_match else 10
+            limit = batch_count
+            batch_start_index = None
         else:
-            num_match = re.search(r'\b(?:next|first|give|explain|show|algo)?\s*(\d+)\b', clean_q)
+            num_match = re.search(r'\b(?:first|give|explain|show|algo)\s+(\d+)\b', clean_q)
             if num_match:
                 found_num = int(num_match.group(1))
-                if found_num in [5, 10, 15, 20, 25, 30, 40, 50] or "next" in clean_q or "first" in clean_q:
+                if found_num in [5, 10, 15, 20, 25, 30, 40, 50]:
                     batch_count = found_num
-                    if "next" in clean_q:
-                        batch_start_index = None
-                    else:
-                        batch_start_index = 1
+                    batch_start_index = 1
 
         sort_by = None
-        if any(w in clean_q for w in ["top", "popular", "most frequent", "frequent", "frequency"]):
+        if any(w in clean_q for w in ["top", "popular", "most frequent", "frequent", "frequency"]) or is_pagination_query:
             sort_by = "frequency"
         elif any(w in clean_q for w in ["acceptance", "easiest"]):
             sort_by = "acceptance_rate"

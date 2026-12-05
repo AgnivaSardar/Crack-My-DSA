@@ -1,16 +1,23 @@
 const isProdBuild = import.meta.env.PROD || (typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1')
+const isRenderHost = typeof window !== 'undefined' && window.location.hostname.endsWith('.onrender.com')
+const RENDER_BACKEND_URL = 'https://crack-my-dsa-1.onrender.com'
 
-// In production / remote host, always use relative '/api' proxy
+// Use VITE_API_BASE_URL when configured; on Render static site fall back to the Render backend service
 let envBase = import.meta.env.VITE_API_BASE_URL || '/api'
 if (isProdBuild && envBase.includes('localhost')) {
-  envBase = '/api'
+  envBase = isRenderHost ? RENDER_BACKEND_URL : '/api'
+}
+if (isProdBuild && isRenderHost && envBase === '/api') {
+  envBase = RENDER_BACKEND_URL
 }
 
 const API_BASE = envBase
 const PRIMARY_BASE = API_BASE
 const FALLBACK_BASES = [
   PRIMARY_BASE,
-  ...(import.meta.env.DEV ? ['http://localhost:8000', 'http://127.0.0.1:8000', '/api'] : ['/api'])
+  ...(import.meta.env.DEV
+    ? ['/api', 'http://localhost:8000', 'http://127.0.0.1:8000']
+    : [RENDER_BACKEND_URL, '/api'])
 ].filter((v, i, a) => v && a.indexOf(v) === i)
 
 async function safeFetch(url, options = {}) {
