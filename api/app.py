@@ -1,10 +1,12 @@
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 import sys
 import json
+import threading
 
 # Add project root to python path
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -22,7 +24,7 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Enable CORS for frontend integration
+# Enable CORS & GZip compression for frontend integration
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -30,12 +32,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
-# Global variables for RAG components
+# Global variables for RAG components and metadata cache
 embedding_manager = None
 chroma_manager = None
 retriever = None
 generator = None
+_metadata_cache: Optional[Dict[str, Any]] = None
+_metadata_mtime: Optional[float] = None
+_metadata_lock = threading.Lock()
 
 @app.on_event("startup")
 def startup_event():
@@ -66,6 +72,11 @@ def startup_event():
         print(f"[Startup Error] LeetCodeGenerator: {e}")
         generator = None
 
+    try:
+        get_filter_metadata()
+    except Exception as e:
+        print(f"[Startup Error] Metadata cache warmup: {e}")
+
     print("RAG startup initialization completed.")
 
 @app.get("/")
@@ -93,7 +104,7 @@ class IngestStatus(BaseModel):
 
 @app.post("/query", response_model=QueryResponse)
 @app.post("/api/query", response_model=QueryResponse)
-async def query_rag(request: QueryRequest):
+def query_rag(request: QueryRequest):
     """Submits a query to the RAG pipeline and returns the generated answer and references."""
     global embedding_manager, chroma_manager, retriever, generator
 
@@ -186,7 +197,7 @@ async def query_rag(request: QueryRequest):
 
 @app.get("/stats")
 @app.get("/api/stats")
-async def get_db_stats():
+def get_db_stats():
     """Returns database statistics including total questions ingested."""
     if not chroma_manager:
         raise HTTPException(status_code=503, detail="Chroma DB is not connected.")
@@ -194,46 +205,53 @@ async def get_db_stats():
 
 @app.get("/metadata")
 @app.get("/api/metadata")
-async def get_filter_metadata():
-    """Returns lists of all unique companies, topics, and company-topic mappings available in the cleaned dataset."""
+def get_filter_metadata():
+    """Returns cached lists of all unique companies, topics, and company-topic mappings."""
+    global _metadata_cache, _metadata_mtime
     cleaned_file = config.PROCESSED_DATA_DIR / "cleaned_problems.json"
-    
+
     if not cleaned_file.exists():
         return {
             "companies": ["Google", "Amazon", "Meta", "Microsoft", "Netflix", "Apple"],
             "topics": ["Array", "String", "Hash Table", "Dynamic Programming", "Graph", "Tree", "Binary Search"],
             "company_topics": {}
         }
-        
+
     try:
-        with open(cleaned_file, "r", encoding="utf-8") as f:
-            problems = json.load(f)
-            
-        companies = sorted(list(set(p["company"] for p in problems if p.get("company"))))
-        
-        company_topics = {}
-        all_topics = set()
-        
-        for p in problems:
-            comp = p.get("company")
-            p_topics = p.get("topics", [])
-            if comp:
-                if comp not in company_topics:
-                    company_topics[comp] = set()
-                for t in p_topics:
-                    if t:
-                        t_clean = t.strip()
-                        company_topics[comp].add(t_clean)
-                        all_topics.add(t_clean)
-                        
-        company_topics_clean = {c: sorted(list(ts)) for c, ts in company_topics.items()}
-        topics = sorted(list(all_topics))
-        
-        return {
-            "companies": companies,
-            "topics": topics,
-            "company_topics": company_topics_clean
-        }
+        current_mtime = cleaned_file.stat().st_mtime
+        if _metadata_cache is not None and _metadata_mtime == current_mtime:
+            return _metadata_cache
+
+        with _metadata_lock:
+            if _metadata_cache is not None and _metadata_mtime == current_mtime:
+                return _metadata_cache
+
+            with open(cleaned_file, "r", encoding="utf-8") as f:
+                problems = json.load(f)
+
+            companies = sorted(list(set(p["company"] for p in problems if p.get("company"))))
+            company_topics = {}
+            all_topics = set()
+
+            for p in problems:
+                comp = p.get("company")
+                p_topics = p.get("topics", [])
+                if comp:
+                    if comp not in company_topics:
+                        company_topics[comp] = set()
+                    for t in p_topics:
+                        if t:
+                            t_clean = t.strip()
+                            company_topics[comp].add(t_clean)
+                            all_topics.add(t_clean)
+
+            _metadata_cache = {
+                "companies": companies,
+                "topics": sorted(list(all_topics)),
+                "company_topics": {c: sorted(list(ts)) for c, ts in company_topics.items()}
+            }
+            _metadata_mtime = current_mtime
+            return _metadata_cache
     except Exception as e:
         print(f"Error building filter metadata: {e}")
         raise HTTPException(status_code=500, detail="Failed to load metadata file.")
@@ -265,7 +283,7 @@ class SaveSessionRequest(BaseModel):
 
 @app.post("/users")
 @app.post("/api/users")
-async def get_or_create_user(request: UserRequest):
+def get_or_create_user(request: UserRequest):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -280,7 +298,7 @@ async def get_or_create_user(request: UserRequest):
 
 @app.get("/users/{email}/sessions")
 @app.get("/api/users/{email}/sessions")
-async def get_user_sessions(email: str):
+def get_user_sessions(email: str):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -291,7 +309,7 @@ async def get_user_sessions(email: str):
 
 @app.post("/sessions")
 @app.post("/api/sessions")
-async def save_session(request: SaveSessionRequest):
+def save_session(request: SaveSessionRequest):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -308,7 +326,7 @@ async def save_session(request: SaveSessionRequest):
 
 @app.delete("/sessions/{session_id}")
 @app.delete("/api/sessions/{session_id}")
-async def delete_session(session_id: str):
+def delete_session(session_id: str):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -326,7 +344,7 @@ class LeetCodeSyncRequest(BaseModel):
 
 @app.get("/users/{email}/profile")
 @app.get("/api/users/{email}/profile")
-async def get_user_profile(email: str):
+def get_user_profile(email: str):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -337,7 +355,7 @@ async def get_user_profile(email: str):
 
 @app.get("/users/{email}/solved")
 @app.get("/api/users/{email}/solved")
-async def get_user_solved_problems(email: str):
+def get_user_solved_problems(email: str):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -350,7 +368,7 @@ async def get_user_solved_problems(email: str):
 
 @app.post("/users/{email}/auto-sync")
 @app.post("/api/users/{email}/auto-sync")
-async def auto_sync_user_leetcode_by_email(email: str):
+def auto_sync_user_leetcode_by_email(email: str):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -371,7 +389,7 @@ async def auto_sync_user_leetcode_by_email(email: str):
 
 @app.post("/users/{email}/solved")
 @app.post("/api/users/{email}/solved")
-async def toggle_user_solved_problem(email: str, request: SolvedProblemRequest):
+def toggle_user_solved_problem(email: str, request: SolvedProblemRequest):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -382,7 +400,7 @@ async def toggle_user_solved_problem(email: str, request: SolvedProblemRequest):
 
 @app.post("/users/{email}/sync-leetcode")
 @app.post("/api/users/{email}/sync-leetcode")
-async def sync_user_leetcode(email: str, request: LeetCodeSyncRequest):
+def sync_user_leetcode(email: str, request: LeetCodeSyncRequest):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -412,7 +430,7 @@ class DSADoubtRequest(BaseModel):
 
 @app.get("/dsa/topics")
 @app.get("/api/dsa/topics")
-async def get_dsa_topics(user_email: Optional[str] = None):
+def get_dsa_topics(user_email: Optional[str] = None):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -422,7 +440,7 @@ async def get_dsa_topics(user_email: Optional[str] = None):
 
 @app.get("/dsa/topics/{topic_id}")
 @app.get("/api/dsa/topics/{topic_id}")
-async def get_dsa_topic_problems(topic_id: int, user_email: Optional[str] = None):
+def get_dsa_topic_problems(topic_id: int, user_email: Optional[str] = None):
     try:
         from vectorstore.chat_db import ChatDatabaseManager
         db = ChatDatabaseManager()
@@ -432,7 +450,7 @@ async def get_dsa_topic_problems(topic_id: int, user_email: Optional[str] = None
 
 @app.post("/dsa/progress")
 @app.post("/api/dsa/progress")
-async def toggle_dsa_progress(request: DSAProgressRequest):
+def toggle_dsa_progress(request: DSAProgressRequest):
     try:
         if not request.user_email:
             return {"status": "guest", "is_completed": request.is_completed}
@@ -445,7 +463,7 @@ async def toggle_dsa_progress(request: DSAProgressRequest):
 
 @app.post("/dsa/doubt")
 @app.post("/api/dsa/doubt")
-async def ask_dsa_doubt(request: DSADoubtRequest):
+def ask_dsa_doubt(request: DSADoubtRequest):
     try:
         global generator
         if not generator:
@@ -494,7 +512,7 @@ class DSASubmitCodeRequest(BaseModel):
 
 @app.post("/dsa/run_code")
 @app.post("/api/dsa/run_code")
-async def run_dsa_code(request: DSARunCodeRequest):
+def run_dsa_code(request: DSARunCodeRequest):
     try:
         from api.code_runner import execute_user_code, get_problem_test_cases
         exec_res = execute_user_code(request.language, request.code, request.stdin or "", request.problem_title or "")
@@ -559,7 +577,7 @@ async def run_dsa_code(request: DSARunCodeRequest):
 
 @app.post("/dsa/submit_code")
 @app.post("/api/dsa/submit_code")
-async def submit_dsa_code(request: DSASubmitCodeRequest):
+def submit_dsa_code(request: DSASubmitCodeRequest):
     try:
         from api.code_runner import execute_user_code, get_problem_test_cases
         test_suite = get_problem_test_cases(request.problem_title)

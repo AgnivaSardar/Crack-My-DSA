@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import json
+import threading
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
@@ -9,48 +10,95 @@ load_dotenv()
 
 DB_FILE = Path(__file__).resolve().parent.parent / "data" / "chat_history.db"
 
+_thread_local = threading.local()
+_schema_lock = threading.Lock()
+_initialized_targets = set()
+
+
 class ChatDatabaseManager:
     def __init__(self):
         self.is_postgres = False
+        self._target_key = None
         self.conn = self._get_connection()
-        self._create_tables()
+        if self._target_key not in _initialized_targets:
+            with _schema_lock:
+                if self._target_key not in _initialized_targets:
+                    self._create_tables()
+                    _initialized_targets.add(self._target_key)
+
+    def _resolve_pg_url(self) -> Optional[str]:
+        pg_url = os.getenv("DIRECT_URL") or os.getenv("DATABASE_URL")
+        if not pg_url:
+            return None
+        from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+        # Handle raw @ in password if unencoded
+        if "@" in pg_url and "%40" not in pg_url:
+            parts = pg_url.split("://")
+            if len(parts) == 2:
+                user_pass_host = parts[1].split("@")
+                if len(user_pass_host) >= 3:
+                    user_pass = user_pass_host[0] + "%40" + user_pass_host[1]
+                    host_db = "@".join(user_pass_host[2:])
+                    pg_url = f"{parts[0]}://{user_pass}@{host_db}"
+
+        # Strip Prisma/pgbouncer query parameter unsupported by psycopg2
+        parsed = urlparse(pg_url)
+        if parsed.query:
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            qs.pop("pgbouncer", None)
+            new_query = urlencode(qs, doseq=True)
+            pg_url = urlunparse(parsed._replace(query=new_query))
+        return pg_url
 
     def _get_connection(self):
-        pg_url = os.getenv("DIRECT_URL") or os.getenv("DATABASE_URL")
+        pg_url = self._resolve_pg_url()
         if pg_url:
             try:
                 import psycopg2
                 import psycopg2.extras
-                from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
-                # Handle raw @ in password if unencoded
-                if "@" in pg_url and "%40" not in pg_url:
-                    parts = pg_url.split("://")
-                    if len(parts) == 2:
-                        user_pass_host = parts[1].split("@")
-                        if len(user_pass_host) >= 3:
-                            user_pass = user_pass_host[0] + "%40" + user_pass_host[1]
-                            host_db = "@".join(user_pass_host[2:])
-                            pg_url = f"{parts[0]}://{user_pass}@{host_db}"
 
-                # Strip Prisma/pgbouncer query parameter unsupported by psycopg2
-                parsed = urlparse(pg_url)
-                if parsed.query:
-                    qs = parse_qs(parsed.query, keep_blank_values=True)
-                    qs.pop("pgbouncer", None)
-                    new_query = urlencode(qs, doseq=True)
-                    pg_url = urlunparse(parsed._replace(query=new_query))
+                cached = getattr(_thread_local, "pg_conn_info", None)
+                if cached and cached[0] == pg_url and cached[1] is not None and cached[1].closed == 0:
+                    try:
+                        cached[1].rollback()
+                        self.is_postgres = True
+                        self._target_key = f"pg:{pg_url}"
+                        return cached[1]
+                    except Exception:
+                        try:
+                            cached[1].close()
+                        except Exception:
+                            pass
 
-                conn = psycopg2.connect(pg_url, connect_timeout=5)
+                conn = psycopg2.connect(
+                    pg_url,
+                    connect_timeout=5,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=5,
+                )
+                _thread_local.pg_conn_info = (pg_url, conn)
                 self.is_postgres = True
+                self._target_key = f"pg:{pg_url}"
                 print("ChatDatabaseManager: Connected to Supabase PostgreSQL database.")
                 return conn
             except Exception as e:
                 print(f"ChatDatabaseManager warning: PostgreSQL connection failed ({e}), falling back to SQLite.")
 
+        db_str = str(DB_FILE)
+        cached_sq = getattr(_thread_local, "sqlite_conn_info", None)
+        if cached_sq and cached_sq[0] == db_str and cached_sq[1] is not None:
+            self.is_postgres = False
+            self._target_key = f"sqlite:{db_str}"
+            return cached_sq[1]
+
         DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(DB_FILE), check_same_thread=False)
+        conn = sqlite3.connect(db_str, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        _thread_local.sqlite_conn_info = (db_str, conn)
         self.is_postgres = False
+        self._target_key = f"sqlite:{db_str}"
         return conn
 
     def _create_tables(self):
@@ -336,34 +384,66 @@ class ChatDatabaseManager:
         if self.is_postgres:
             import psycopg2.extras
             with self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cursor:
-                cursor.execute("SELECT * FROM chat_sessions WHERE user_email = %s ORDER BY updated_at DESC", (email,))
+                cursor.execute(
+                    "SELECT id, title, last_references FROM chat_sessions WHERE user_email = %s ORDER BY updated_at DESC",
+                    (email,)
+                )
                 session_rows = cursor.fetchall()
+                if not session_rows:
+                    return {}
+
+                session_ids = [s_row["id"] for s_row in session_rows]
+                cursor.execute(
+                    "SELECT session_id, role, content FROM chat_messages WHERE session_id = ANY(%s) ORDER BY id ASC",
+                    (session_ids,)
+                )
+                msgs_by_session: Dict[str, List[Dict[str, Any]]] = {}
+                for m in cursor.fetchall():
+                    msgs_by_session.setdefault(m["session_id"], []).append({
+                        "role": m["role"],
+                        "content": m["content"]
+                    })
+
                 sessions = {}
                 for s_row in session_rows:
                     s_id = s_row["id"]
-                    cursor.execute("SELECT role, content FROM chat_messages WHERE session_id = %s ORDER BY id ASC", (s_id,))
-                    msg_rows = cursor.fetchall()
-                    messages = [{"role": m["role"], "content": m["content"]} for m in msg_rows]
+                    raw_refs = s_row["last_references"]
                     sessions[s_id] = {
                         "title": s_row["title"],
-                        "last_references": json.loads(s_row["last_references"]) if isinstance(s_row["last_references"], str) else s_row["last_references"],
-                        "messages": messages
+                        "last_references": json.loads(raw_refs) if isinstance(raw_refs, str) else raw_refs,
+                        "messages": msgs_by_session.get(s_id, [])
                     }
                 return sessions
         else:
             cursor = self.conn.cursor()
-            cursor.execute("SELECT * FROM chat_sessions WHERE user_email = ? ORDER BY updated_at DESC", (email,))
+            cursor.execute(
+                "SELECT id, title, last_references FROM chat_sessions WHERE user_email = ? ORDER BY updated_at DESC",
+                (email,)
+            )
             session_rows = cursor.fetchall()
+            if not session_rows:
+                return {}
+
+            session_ids = [s_row["id"] for s_row in session_rows]
+            placeholders = ",".join("?" for _ in session_ids)
+            cursor.execute(
+                f"SELECT session_id, role, content FROM chat_messages WHERE session_id IN ({placeholders}) ORDER BY id ASC",
+                session_ids
+            )
+            msgs_by_session: Dict[str, List[Dict[str, Any]]] = {}
+            for m in cursor.fetchall():
+                msgs_by_session.setdefault(m["session_id"], []).append({
+                    "role": m["role"],
+                    "content": m["content"]
+                })
+
             sessions = {}
             for s_row in session_rows:
                 s_id = s_row["id"]
-                cursor.execute("SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY id ASC", (s_id,))
-                msg_rows = cursor.fetchall()
-                messages = [{"role": m["role"], "content": m["content"]} for m in msg_rows]
                 sessions[s_id] = {
                     "title": s_row["title"],
                     "last_references": json.loads(s_row["last_references"]),
-                    "messages": messages
+                    "messages": msgs_by_session.get(s_id, [])
                 }
             return sessions
 

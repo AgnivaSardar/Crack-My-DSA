@@ -309,6 +309,57 @@ class TestChatAndRAGEdgeCases(unittest.TestCase):
             self.assertEqual(r_err.status_code, 200)
             self.assertNotEqual(r_err.json()["status"], "Success")
 
+    def test_12_db_reuse_bulk_sessions_and_metadata_cache(self):
+        """Verify ChatDatabaseManager reuses connections, bulk-fetches sessions, and /metadata caches + gzips."""
+        import tempfile, time
+        import vectorstore.chat_db as chat_db_mod
+        from vectorstore.chat_db import ChatDatabaseManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_db_file = chat_db_mod.DB_FILE
+            try:
+                chat_db_mod.DB_FILE = Path(tmpdir) / "test_perf.db"
+                with patch.dict("os.environ", {"DIRECT_URL": "", "DATABASE_URL": ""}):
+                    db1 = ChatDatabaseManager()
+                    db2 = ChatDatabaseManager()
+                    self.assertIs(db1.conn, db2.conn)
+
+                    # Save multiple sessions & verify bulk fetch
+                    for i in range(5):
+                        db1.save_session(
+                            session_id=f"s_{i}",
+                            user_email="perf@example.com",
+                            title=f"Session {i}",
+                            messages=[{"role": "user", "content": f"Q{i}"}, {"role": "assistant", "content": f"A{i}"}],
+                            last_references=[]
+                        )
+                    sessions = db2.get_user_sessions("perf@example.com")
+                    self.assertEqual(len(sessions), 5)
+                    for i in range(5):
+                        self.assertEqual(len(sessions[f"s_{i}"]["messages"]), 2)
+                        self.assertEqual(sessions[f"s_{i}"]["messages"][0]["content"], f"Q{i}")
+            finally:
+                # Close thread-local sqlite conn so TempDirectory cleans up cleanly on Windows
+                sq_info = getattr(chat_db_mod._thread_local, "sqlite_conn_info", None)
+                if sq_info and sq_info[1]:
+                    try:
+                        sq_info[1].close()
+                    except Exception:
+                        pass
+                    chat_db_mod._thread_local.sqlite_conn_info = None
+                chat_db_mod.DB_FILE = orig_db_file
+
+        # Verify /api/metadata caching + gzip
+        with TestClient(app) as client:
+            t0 = time.time()
+            r1 = client.get("/api/metadata", headers={"Accept-Encoding": "gzip"})
+            r2 = client.get("/api/metadata", headers={"Accept-Encoding": "gzip"})
+            elapsed = time.time() - t0
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r1.headers.get("content-encoding"), "gzip")
+            self.assertLess(elapsed, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
