@@ -94,18 +94,26 @@ class QueryParser:
 
         topics_map = {
             "backtracking": "Backtracking",
+            "graph theory": "Graph",
             "graph": "Graph",
             "dynamic programming": "Dynamic Programming",
             "dp": "Dynamic Programming",
             "array": "Array",
+            "arrays": "Array",
             "string": "String",
+            "strings": "String",
+            "binary search tree": "Binary Search Tree",
+            "bst": "Binary Search Tree",
+            "binary tree": "Binary Tree",
             "tree": "Tree",
-            "binary tree": "Tree",
+            "trees": "Tree",
             "hash table": "Hash Table",
             "hashmap": "Hash Table",
+            "hashing": "Hash Table",
             "binary search": "Binary Search",
             "sliding window": "Sliding Window",
             "two pointers": "Two Pointers",
+            "monotonic stack": "Monotonic Stack",
             "stack": "Stack",
             "recursion": "Recursion",
             "linked list": "Linked List",
@@ -117,6 +125,18 @@ class QueryParser:
             "greedy": "Greedy",
             "sorting": "Sorting",
             "math": "Math",
+            "breadth-first search": "Breadth-First Search",
+            "bfs": "Breadth-First Search",
+            "depth-first search": "Depth-First Search",
+            "dfs": "Depth-First Search",
+            "union-find": "Union-Find",
+            "union find": "Union-Find",
+            "topological sort": "Topological Sort",
+            "prefix sum": "Prefix Sum",
+            "segment tree": "Segment Tree",
+            "design": "Design",
+            "database": "Database",
+            "sql": "Database",
         }
         found_topics = []
         for k, v in topics_map.items():
@@ -178,6 +198,9 @@ class QueryParser:
                 if not content:
                     continue
                 hist_filters = self._extract_filters_from_text(content, companies)
+                # Stop inheriting older filters once we cross a different explicit company context
+                if company and hist_filters["company"] and hist_filters["company"].lower() != company.lower():
+                    break
                 if not company and hist_filters["company"]:
                     company = hist_filters["company"]
                 # Only inherit topic/difficulty/timeframe if user didn't specify a brand-new company
@@ -228,7 +251,7 @@ class QueryParser:
                     batch_start_index = 1
 
         sort_by = None
-        if any(w in clean_q for w in ["top", "popular", "most frequent", "frequent", "frequency"]) or is_pagination_query:
+        if any(w in clean_q for w in ["top", "popular", "most frequent", "frequent", "frequency", "what kind", "mostly ask", "topics"]) or is_pagination_query:
             sort_by = "frequency"
         elif any(w in clean_q for w in ["acceptance", "easiest"]):
             sort_by = "acceptance_rate"

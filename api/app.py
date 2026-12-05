@@ -96,6 +96,12 @@ class IngestStatus(BaseModel):
 async def query_rag(request: QueryRequest):
     """Submits a query to the RAG pipeline and returns the generated answer and references."""
     global embedding_manager, chroma_manager, retriever, generator
+
+    if not request.query or not request.query.strip():
+        return QueryResponse(
+            answer="Please enter a question or select filters to search.",
+            retrieved_questions=[]
+        )
     
     # Lazy fallback initialization if any component is missing
     if not retriever:

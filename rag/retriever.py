@@ -15,7 +15,7 @@ class LeetCodeRetriever:
         self.db = chroma_manager
         self.query_parser = QueryParser()
         
-        # Build a case-insensitive company name mapping from raw folders
+        # Build a case-insensitive company name mapping from raw folders + cleaned JSON
         self.company_map = {}
         try:
             from configs import config
@@ -24,8 +24,45 @@ class LeetCodeRetriever:
                 for item in data_dir.iterdir():
                     if item.is_dir() and not item.name.startswith("."):
                         self.company_map[item.name.lower()] = item.name
+            cleaned_file = config.PROCESSED_DATA_DIR / "cleaned_problems.json"
+            if cleaned_file.exists():
+                with open(cleaned_file, "r", encoding="utf-8") as f:
+                    for p in json.load(f):
+                        comp = p.get("company")
+                        if comp and comp.lower() not in self.company_map:
+                            self.company_map[comp.lower()] = comp
         except Exception as e:
             print(f"[Retriever] Error building company map: {e}")
+
+    def _extract_title_keywords(self, semantic_query: str) -> List[str]:
+        """Extracts meaningful title search keywords, filtering out conversational filler words."""
+        import re
+        stop_words = {
+            "how", "solve", "implement", "explain", "what", "does", "ask", "asked",
+            "give", "show", "get", "top", "list", "questions", "question", "problems",
+            "problem", "code", "with", "the", "for", "and", "about", "mostly", "from",
+            "kind", "leetcode", "java", "python", "cpp", "c++", "next", "more", "all",
+            "focusing", "strictly", "rated", "easy", "medium", "hard", "recently",
+            "recent", "last", "days", "months", "time", "please", "can", "you", "find",
+            "to", "in", "of", "on", "at", "by", "is", "it", "me", "my", "do", "we", "or", "an", "as"
+        }
+        words = re.findall(r'[a-z0-9]+', (semantic_query or "").lower())
+        return [w for w in words if len(w) > 1 and w not in stop_words]
+
+    def _compute_title_match_score(self, title: str, query_words: List[str]) -> float:
+        """Scores how well a problem title matches extracted query keywords, favoring exact/tight matches."""
+        if not query_words:
+            return 0.0
+        title_lower = (title or "").lower()
+        title_tokens = title_lower.split()
+        phrase = " ".join(query_words)
+        matches = sum(1 for w in query_words if w in title_lower)
+        if matches == 0:
+            return 0.0
+        coverage = matches / len(query_words)
+        tightness = matches / max(1, len(title_tokens))
+        exact_bonus = 2.0 if title_lower == phrase else (1.0 if (len(query_words) >= 2 and phrase in title_lower) else 0.0)
+        return coverage + (0.4 * tightness) + exact_bonus
 
     def is_dsa_problem(self, title: str, slug: str, topics: List[str]) -> bool:
         """Helper to determine if a problem is a classic DSA question (excluding SQL, Pandas, JS syntax)."""
@@ -151,7 +188,8 @@ class LeetCodeRetriever:
         elif target_timeframe == "6 months":
             valid_timeframes = ["30 days", "3 months", "6 months"]
         
-        query_words = [w.lower() for w in parsed_params.semantic_query.split() if len(w) > 2]
+        query_words = self._extract_title_keywords(parsed_params.semantic_query)
+        norm_target_topic = target_topic.replace("-", " ") if target_topic else None
         
         for p in problems:
             # 1. Filter by Company
@@ -163,11 +201,11 @@ class LeetCodeRetriever:
                 continue
                 
             # 3. Filter by Topic
-            topics_list = [t.lower() for t in p.get("topics", [])]
+            topics_list = [t.lower().replace("-", " ") for t in p.get("topics", [])]
             topic_match = False
-            if target_topic:
+            if norm_target_topic:
                 for t in topics_list:
-                    if target_topic in t or t in target_topic:
+                    if norm_target_topic in t or t in norm_target_topic:
                         topic_match = True
                         break
                 if not topic_match:
@@ -184,15 +222,22 @@ class LeetCodeRetriever:
                     continue
                     
             # 4. Rank by Keyword Similarity + Frequency
-            title_lower = p.get("title", "").lower()
-            keyword_score = 0.0
-            if query_words:
-                matches = sum(1 for w in query_words if w in title_lower)
-                keyword_score = matches / len(query_words)
-                
+            title_val = p.get("title", "")
+            keyword_score = self._compute_title_match_score(title_val, query_words)
+            if (
+                not target_company
+                and not norm_target_topic
+                and query_words
+                and not parsed_params.wants_all
+                and not parsed_params.is_count_query
+                and parsed_params.sort_by is None
+                and keyword_score == 0.0
+            ):
+                continue
+
             frequency = float(p.get("frequency", 0.0))
             freq_boost = (frequency / 100.0) * 0.5
-            topic_boost = 0.2 if (target_topic and topic_match) else 0.0
+            topic_boost = 0.2 if (norm_target_topic and topic_match) else 0.0
             
             total_score = keyword_score + freq_boost + topic_boost
             
@@ -223,6 +268,15 @@ class LeetCodeRetriever:
                 "score": total_score
             })
             
+        if not target_company:
+            dedup = {}
+            for r in filtered_results:
+                t_key = (r.get("title") or "").strip().lower()
+                existing = dedup.get(t_key)
+                if not existing or (r["score"], r["frequency"]) > (existing["score"], existing["frequency"]):
+                    dedup[t_key] = r
+            filtered_results = list(dedup.values())
+
         # Compute total matching count and breakdown
         total_matching_count = len(filtered_results)
         diff_counts = {}
@@ -442,20 +496,23 @@ class LeetCodeRetriever:
         )
         
         # Always fetch broad candidate pool from DB to compute exact total_matching_count
-        raw_records = self.db.get_all_records(filters=filters, limit=10000)
+        raw_records = self.db.get_all_records(filters=filters, limit=15000)
         processed_results = []
         target_topic = parsed_params.topic.lower() if parsed_params.topic else None
+        norm_target_topic = target_topic.replace("-", " ") if target_topic else None
+        query_words = self._extract_title_keywords(parsed_params.semantic_query)
         
         for res in raw_records:
             metadata = res["metadata"]
             topics_str = metadata.get("topics", "")
             topics_list = [t.strip().lower() for t in topics_str.split(",") if t.strip()]
+            norm_topics_list = [t.replace("-", " ") for t in topics_list]
             frequency = float(metadata.get("frequency", 0.0))
             
-            if target_topic:
+            if norm_target_topic:
                 topic_match = False
-                for t in topics_list:
-                    if target_topic in t or t in target_topic:
+                for t in norm_topics_list:
+                    if norm_target_topic in t or t in norm_target_topic:
                         topic_match = True
                         break
                 if not topic_match:
@@ -473,10 +530,30 @@ class LeetCodeRetriever:
                 p_timeframe = metadata.get("timeframe", "6+ months")
                 if p_timeframe not in valid_timeframes:
                     continue
-                    
+
+            title = metadata.get("title", "Unknown")
+            keyword_score = self._compute_title_match_score(title, query_words)
+            if (
+                not parsed_params.company
+                and not norm_target_topic
+                and query_words
+                and not parsed_params.wants_all
+                and not parsed_params.is_count_query
+                and parsed_params.sort_by is None
+                and keyword_score == 0.0
+            ):
+                continue
+
+            freq_boost = (frequency / 100.0) * 0.5
+            score_val = (
+                frequency if parsed_params.sort_by == "frequency"
+                else metadata.get("acceptance_rate", 0.0) if parsed_params.sort_by == "acceptance_rate"
+                else (keyword_score + freq_boost)
+            )
+
             processed_results.append({
                 "id": res["id"],
-                "title": metadata.get("title", "Unknown"),
+                "title": title,
                 "company": metadata.get("company", "Unknown"),
                 "difficulty": metadata.get("difficulty", "Medium"),
                 "frequency": frequency,
@@ -485,8 +562,18 @@ class LeetCodeRetriever:
                 "topics": topics_str,
                 "link": metadata.get("link", ""),
                 "document": res.get("document", ""),
-                "score": frequency if parsed_params.sort_by == "frequency" else metadata.get("acceptance_rate", 0.0)
+                "score": score_val
             })
+
+        # Deduplicate by title when no specific company filter was requested
+        if not parsed_params.company:
+            dedup = {}
+            for r in processed_results:
+                t_key = r["title"].strip().lower()
+                existing = dedup.get(t_key)
+                if not existing or (r["score"], r["frequency"]) > (existing["score"], existing["frequency"]):
+                    dedup[t_key] = r
+            processed_results = list(dedup.values())
         
         total_matching_count = len(processed_results)
         diff_counts = {}

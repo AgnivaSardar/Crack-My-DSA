@@ -103,10 +103,19 @@ class LeetCodeGenerator:
         query: str,
         retrieved_questions: List[Dict[str, Any]],
         batch_start: int = 1,
-        total_matching_count: Optional[int] = None
+        total_matching_count: Optional[int] = None,
+        difficulty_breakdown: Optional[Dict[str, int]] = None,
+        topic_breakdown: Optional[Dict[str, int]] = None
     ) -> str:
         """Generates a high-quality response offline using static rules and template databases."""
         if not retrieved_questions:
+            if batch_start and batch_start > 1 and total_matching_count:
+                return (
+                    f"### End of Matching Questions\n\n"
+                    f"You have already viewed all **{total_matching_count}** matching questions "
+                    f"(requested starting at **#{batch_start}**).\n\n"
+                    f"Try broadening your topic, difficulty, or recency filters to explore more problems."
+                )
             return (
                 "### [Offline Mode] No problems retrieved\n\n"
                 "I am currently operating in **Local/Offline Mode** because the Gemini API is unreachable or network access is disabled.\n\n"
@@ -122,10 +131,20 @@ class LeetCodeGenerator:
             if start_num > 1
             else f"Here are the **Top {len(retrieved_questions)}**{total_str} questions matching your search:\n"
         )
+        breakdown_lines = []
+        if difficulty_breakdown:
+            diff_summary = ", ".join(f"{k}: {v}" for k, v in difficulty_breakdown.items())
+            breakdown_lines.append(f"**Difficulty Breakdown:** {diff_summary}")
+        if topic_breakdown:
+            top_topics = sorted(topic_breakdown.items(), key=lambda x: x[1], reverse=True)[:8]
+            topic_summary = ", ".join(f"{k} ({v})" for k, v in top_topics)
+            breakdown_lines.append(f"**Top Topics:** {topic_summary}")
+        breakdown_block = ("\n".join(breakdown_lines) + "\n\n") if breakdown_lines else ""
+
         response = [
             "### Crack My DSA (Local/Offline Fallback Mode)\n",
             "> **Note**: The Gemini LLM API is unreachable (likely due to sandbox network restrictions or missing API keys). I am serving this request using local data templates.\n",
-            heading_line
+            heading_line + breakdown_block
         ]
         
         # 1. Print question list table
@@ -217,7 +236,9 @@ class LeetCodeGenerator:
                 query,
                 retrieved_questions,
                 batch_start=batch_start,
-                total_matching_count=total_matching_count
+                total_matching_count=total_matching_count,
+                difficulty_breakdown=difficulty_breakdown,
+                topic_breakdown=topic_breakdown
             )
             
         retrieved_context = self.format_retrieved_questions(retrieved_questions)
@@ -246,7 +267,14 @@ class LeetCodeGenerator:
                 prompt += f"Top Topics Distribution in DB: {dict(sorted_topics)}\n"
             prompt += f"Number of retrieved questions listed in context below: {len(retrieved_questions)}\n\n"
 
-        if batch_start and batch_start > 1 and retrieved_questions:
+        if batch_start and batch_start > 1 and not retrieved_questions and total_matching_count:
+            prompt += (
+                f"PAGINATION DIRECTIVE: The candidate requested starting at #{batch_start}, "
+                f"but there are only {total_matching_count} total matching questions. "
+                f"Politely inform the candidate that they have reached the end of all {total_matching_count} matching questions "
+                f"and suggest adjusting filters.\n\n"
+            )
+        elif batch_start and batch_start > 1 and retrieved_questions:
             resolved_end = batch_end or (batch_start + len(retrieved_questions) - 1)
             prompt += (
                 f"PAGINATION DIRECTIVE: The candidate asked for the next batch of results. "
@@ -290,7 +318,9 @@ class LeetCodeGenerator:
                 query,
                 retrieved_questions,
                 batch_start=batch_start,
-                total_matching_count=total_matching_count
+                total_matching_count=total_matching_count,
+                difficulty_breakdown=difficulty_breakdown,
+                topic_breakdown=topic_breakdown
             )
 
 if __name__ == "__main__":
